@@ -2,7 +2,7 @@
 
 HeatBGMapGenerator is a web-based tool for generating, editing, and exporting racing track maps, designed for use with the game "Heat: Pedal to the Metal".
 
-**Use it online:** https://devjav.github.io/HeatBGMapGenerator/
+**Use it online:** https://varosh1986.github.io/HeatBGMapGenerator/
 
 ## Features
 
