@@ -511,6 +511,11 @@
             box-shadow: 0 0 0 3px var(--teal-light);
         }
 
+
+        .print-size-card { margin-top: 12px; padding: 12px; background: #ebe0c7; border-left: 3px solid var(--teal); border-radius: 4px; }
+        .print-size-main { font-family: var(--font-display); font-size: 23px; font-weight: 700; font-variant-numeric: tabular-nums; margin: 5px 0; }
+        .print-size-detail { font-size: 12px; color: var(--ink-2); line-height: 1.5; }
+
         .color-grid {
             display: grid;
             grid-template-columns: 1fr 1fr;
@@ -787,6 +792,27 @@
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 21C3 11 10 4 21 4"/><path d="M8 21c0-7 5-12 13-12" stroke-dasharray="3 3"/></svg>
                 <span>Lines</span>
             </button>
+            <button class="tool-btn" id="startFinishMode" title="Place start/finish line and 12-car grid">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 3v18M20 3v18M4 7h16M4 11h16M4 15h16M4 19h16"/><path d="M4 7h4v4H4zM12 15h4v4h-4z" fill="currentColor"/></svg><span>Start</span>
+            </button>
+            <button class="tool-btn" id="weatherMode" title="Place rectangular weather token areas">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="5" width="20" height="14" rx="1" stroke-dasharray="3 2"/><path d="M7 14a3 3 0 0 1 5-2 4 4 0 0 1 7 2"/></svg><span>Weather</span>
+            </button>
+            <button class="tool-btn" id="distanceShadowMode" title="Toggle dark shadow on individual orange distance numbers">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 4h14v14H5z" fill="#d88a24"/><path d="M8 7h8v8H8z" stroke="#111"/><path d="M9 10h6" stroke="#111"/><path d="M7 21h14" stroke="#111"/></svg><span>Shadow</span>
+            </button>
+            <button class="tool-btn" id="surfaceMode" title="Color individual track fields for heat, tunnel or heavy rain">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 5h18v14H3z"/><path d="M3 12h18M12 5v14" stroke="#62a9cf"/><path d="M5 8h5" stroke="#c58b60"/></svg><span>Surface</span>
+            </button>
+            <button class="tool-btn" id="chicaneMode" title="Toggle chicane colors for individual curves">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M3 18h18"/><path d="M5 6l4 12M11 6l4 12M17 6l4 12" stroke="#38aee8"/></svg><span>Chicane</span>
+            </button>
+            <button class="tool-btn" id="legendMode" title="Toggle orange legend line before a corner">
+                <svg viewBox="0 0 24 24" fill="none" stroke="#e0a43a" stroke-width="3"><path d="M3 18L9 6l5 7 7-10"/></svg><span>Legend</span>
+            </button>
+            <button class="tool-btn" id="eraserMode" title="Remove placed weather stations or start/finish annotations">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 15l8-10a2 2 0 0 1 3-.2l7 6.5a2 2 0 0 1 .1 2.8l-5 5.5H8z"/><path d="M8 19l5-6"/></svg><span>Eraser</span>
+            </button>
             <div class="rail-divider"></div>
             <button class="tool-btn" id="fitView" title="Fit track to screen">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
@@ -826,6 +852,19 @@
                 <div class="mode-hint" id="kerbControls" style="display: none;" title="Click near a track edge to add or remove kerbs on that side.">
                     <strong>Kerbs</strong>Click near a track edge to add or remove kerbs on that side.
                 </div>
+                <div class="mode-hint" id="startFinishControls" style="display:none"><strong>Start / Grid</strong>Click the track to place the start/finish line and 12-car grid.</div>
+                <div class="mode-hint" id="weatherModeControls" style="display:none"><strong>Weather</strong>Click a straight or curved track section to add a divided rectangular token area. Blue fill can be toggled in Track settings.</div>
+                <div class="mode-hint" id="surfaceModeControls" style="display:none"><strong>Track conditions</strong>Choose a surface below, then click individual track fields. Choose “Clear” to remove a field tint.
+                    <label class="muted" for="surfaceType" style="display:block;margin-top:8px">Surface</label>
+                    <select id="surfaceType" style="width:100%;height:34px;margin-top:5px;border:1px solid var(--line);border-radius:4px;background:#fffaf0;padding:0 8px">
+                        <option value="gravel">Gravel – sand / reddish</option>
+                        <option value="tunnel">Tunnel – dark</option>
+                        <option value="rain">Heavy Rain – blue</option>
+                        <option value="">Clear field</option>
+                    </select>
+                </div>
+                <div class="mode-hint" id="chicaneModeControls" style="display:none"><strong>Chicane</strong>Click an existing curve marker to toggle blue/white kerbs and blue speed markers for that curve. No extra symbols are placed.</div>
+                <div class="mode-hint" id="legendModeControls" style="display:none"><strong>Legend</strong>Click a segment before a corner to toggle its orange legend line.</div>
                 <div class="mode-hint" id="whiteLineControls" style="display: none;" title="Click near a track edge to add, remove or switch the white line up to the next corner.">
                     <strong>Lines</strong>Click near a track edge to add, remove or switch the white line up to the next corner.
                 </div>
@@ -841,6 +880,14 @@
 
             <!-- Track tab -->
             <div class="tab-panel active" id="tab-track" role="tabpanel">
+                <div class="panel-section" style="padding:0 2px 14px;border-bottom:1px solid var(--line)">
+                    <div class="section-title">Starting Grid</div>
+                    <label class="muted" for="gridSide">Pole position (place 1)</label>
+                    <select id="gridSide" style="width:100%;height:34px;margin-top:5px;border:1px solid var(--line);border-radius:4px;background:#fffaf0;padding:0 8px">
+                        <option value="inside">Inside</option><option value="outside">Outside</option>
+                    </select>
+                    <p class="muted" style="margin-top:6px">The 12 grid boxes are arranged in six rows directly on the track behind the start/finish line.</p>
+                </div>
                 <div class="panel-section">
                     <div class="section-title"><span class="step-num">1</span> Centerline</div>
                     <div class="file-upload" id="fileUpload">
@@ -868,12 +915,17 @@
                             <label for="segmentLength">Space length</label>
                             <input type="number" id="segmentLength" value="300" min="10" max="1000" step="25">
                         </div>
+                        <div class="form-group">
+                            <label for="targetFieldCount">Target fields (resize track)</label>
+                            <input type="number" id="targetFieldCount" value="0" min="0" max="1000" step="1">
+                            <small class="help-text">Resizes and simplifies the track length to approximately this many spaces. Field width and space length stay unchanged so cars keep fitting. 0 keeps the original size.</small>
+                        </div>
                     </div>
                     <button class="btn primary" id="generateBtn">
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 21V4M5 4h12l-3 4 3 4H5"/></svg>
                         Generate track
                     </button>
-                    <p class="muted" style="margin-top: 8px;">Units are those of your SVG. Closed loops get evenly sized spaces close to this length.</p>
+                    <p class="muted" style="margin-top: 8px;">Units are those of your SVG. Set Target fields to 0 to use Space length, or enter an approximate number of fields.</p>
                 </div>
 
                 <div class="panel-section">
@@ -1000,6 +1052,20 @@
                         <button class="btn" id="exportSVG">Export SVG</button>
                     </div>
                     <p class="muted" style="margin-top: 8px;">Exports always contain the whole track with a transparent background, whatever the current zoom.</p>
+                    <div class="panel-section" style="margin-top:16px;">
+                        <div class="section-title">Druckmaße</div>
+                        <div class="form-group">
+                            <label for="printDpi">Druckauflösung (DPI)</label>
+                            <input type="number" id="printDpi" value="300" min="30" max="1200" step="1">
+                        </div>
+                        <div class="print-size-card" aria-live="polite">
+                            <div class="muted">PNG bei gewählter Auflösung</div>
+                            <div class="print-size-main" id="printSizeResult">–</div>
+                            <div class="print-size-detail" id="printSizePixels">Erzeuge eine Strecke, um die Druckmaße zu berechnen.</div>
+                            <div class="print-size-detail" id="printSizeSvg" style="margin-top:6px;"></div>
+                        </div>
+                        <p class="muted" style="margin-top:8px;">Berechnung anhand der vollständigen Exportfläche inklusive Rand. PNG-Druckmaß = Pixelmaß ÷ DPI. SVG-Maß basiert auf dem Standard von 96 CSS-DPI.</p>
+                    </div>
                 </div>
 
                 <div class="panel-section">

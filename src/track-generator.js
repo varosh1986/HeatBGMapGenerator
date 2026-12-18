@@ -7,6 +7,7 @@ class HeatTrackGenerator {
         this.draggedSegmentId = null;
         this.dragStartX = 0;
         this.dragStartY = 0;
+        this.mapAnnotations = { startFinish: null, weatherAreas: [] };
         this.scale = 1;
         this.panX = 0;
         this.panY = 0;
@@ -91,6 +92,21 @@ class HeatTrackGenerator {
         document.getElementById('curveMode').addEventListener('click', () => this.setMode('curve'));
         document.getElementById('kerbMode').addEventListener('click', () => this.setMode('kerb'));
         document.getElementById('whiteLineMode').addEventListener('click', () => this.setMode('whiteLine'));
+        document.getElementById('startFinishMode').addEventListener('click', () => this.setMode('startFinish'));
+        document.getElementById('weatherMode').addEventListener('click', () => this.setMode('weather'));
+        document.getElementById('surfaceMode').addEventListener('click', () => this.setMode('surface'));
+        document.getElementById('distanceShadowMode').addEventListener('click', () => this.setMode('distanceShadow'));
+        document.getElementById('gridSide').addEventListener('change', (e) => {
+            if (this.mapAnnotations?.startFinish) {
+                this.mapAnnotations.startFinish.side = e.target.value || 'inside';
+                this.renderTrack(true);
+                this.markEdited();
+                this.saveSession();
+            }
+        });
+        document.getElementById('chicaneMode').addEventListener('click', () => this.setMode('chicane'));
+        document.getElementById('legendMode').addEventListener('click', () => this.setMode('legend'));
+        document.getElementById('eraserMode').addEventListener('click', () => this.setMode('eraser'));
 
         // Export buttons
         document.getElementById('exportPNG').addEventListener('click', () => this.exportTrack('png'));
@@ -118,6 +134,7 @@ class HeatTrackGenerator {
         // Settings change listeners
         document.getElementById('trackWidth').addEventListener('change', this.onSettingChange.bind(this));
         document.getElementById('segmentLength').addEventListener('change', this.onSettingChange.bind(this));
+        document.getElementById('targetFieldCount').addEventListener('change', this.onSettingChange.bind(this));
         
         // Visual settings listeners
         document.getElementById('segmentNumberSize').addEventListener('change', this.onVisualSettingChange.bind(this));
@@ -149,11 +166,15 @@ class HeatTrackGenerator {
         document.getElementById('saveSettings').addEventListener('click', this.saveVisualSettings.bind(this));
         document.getElementById('loadSettings').addEventListener('click', this.loadAndApplySettings.bind(this));
         document.getElementById('resetSettings').addEventListener('click', this.resetToDefaultSettings.bind(this));
+
+        ['exportWidth', 'printDpi'].forEach(id => {
+            document.getElementById(id).addEventListener('input', () => this.updatePrintSize());
+        });
     }
 
     // Load images as base64 data URIs for SVG export compatibility
     async loadImagesAsDataURI() {
-        const imagePaths = ['assets/speed_limit_sign.png', 'assets/distance_sign.png'];
+        const imagePaths = ['assets/speed_limit_sign.png', 'assets/speed_limit_sign_blue.png', 'assets/distance_sign.png'];
 
         await Promise.all(imagePaths.map(async imagePath => {
             try {
@@ -334,6 +355,7 @@ class HeatTrackGenerator {
         }
 
         this.centerlinePoints = points;
+        this.sourceCenterlinePoints = points.map(point => [...point]);
         // A new centerline invalidates any previously generated track
         this.trackData = null;
         console.log(`Extracted ${points.length} centerline points`);
@@ -422,16 +444,37 @@ class HeatTrackGenerator {
 
         const trackWidth = parseFloat(document.getElementById('trackWidth').value);
         const segmentLength = parseFloat(document.getElementById('segmentLength').value);
+        const targetFieldCount = Math.max(0, Math.min(1000, Math.round(Number(document.getElementById('targetFieldCount').value) || 0)));
 
         this.showLoading(true);
         let generated = false;
 
         try {
-            // Generate track borders
-            this.generateTrackBorders(trackWidth);
+            // When a target is set, resize the actual track geometry so its length
+            // approaches targetFieldCount * Space length. Always start from the
+            // original imported centerline to avoid cumulative scaling.
+            const sourcePoints = (this.sourceCenterlinePoints || this.centerlinePoints).map(point => [...point]);
+            // Keep the road/field width unchanged so the existing car footprint
+            // continues to fit. Only the centerline's overall length is optimized.
+            const effectiveTrackWidth = trackWidth;
+            let geometryScale = 1;
+            let simplifiedPointCount = sourcePoints.length;
+
+            if (targetFieldCount > 0) {
+                const optimized = this.optimizeCenterlineForTarget(sourcePoints, targetFieldCount, segmentLength, trackWidth);
+                this.centerlinePoints = optimized.points;
+                geometryScale = optimized.scale;
+                simplifiedPointCount = optimized.points.length;
+                // Deliberately do not scale effectiveTrackWidth: field width is fixed.
+            } else {
+                this.centerlinePoints = sourcePoints;
+            }
+
+            // Generate borders from the optimized geometry.
+            this.generateTrackBorders(effectiveTrackWidth);
             
             // Divide track into segments
-            this.divideTrackIntoSegments(segmentLength);
+            this.divideTrackIntoSegments(segmentLength, targetFieldCount || null);
             
             // Calculate spaces to next curve for each segment
             this.calculateSpacesToNextCurve();
@@ -439,11 +482,16 @@ class HeatTrackGenerator {
             // Create track data object
             this.trackData = {
                 centerline: this.centerlinePoints,
+                source_centerline_points: sourcePoints,
                 left_border: this.leftBorderPoints,
                 right_border: this.rightBorderPoints,
                 segments: this.segmentDivisions,
-                track_width: trackWidth,
-                segment_length: segmentLength
+                track_width: effectiveTrackWidth,
+                original_track_width: trackWidth,
+                segment_length: segmentLength,
+                target_field_count: targetFieldCount || null,
+                geometry_scale: geometryScale,
+                centerline_point_count: simplifiedPointCount
             };
             
             // Render the track
@@ -460,6 +508,235 @@ class HeatTrackGenerator {
 
         this.showLoading(false);
         return generated;
+    }
+
+    // Scale and simplify the centerline while retaining its overall shape.
+    // The target length is based on the configured nominal space length.
+    optimizeCenterlineForTarget(sourcePoints, targetFieldCount, segmentLength, trackWidth) {
+        if (!sourcePoints || sourcePoints.length < 3) {
+            throw new Error('Not enough centerline points to optimize');
+        }
+
+        const originalLength = this.calculatePolylineLength(sourcePoints);
+        if (!(originalLength > 0)) {
+            throw new Error('Centerline has no measurable length');
+        }
+
+        const desiredLength = targetFieldCount * segmentLength;
+        const scale = desiredLength / originalLength;
+
+        // Uniformly scale only the centerline around its centroid. Track width
+        // and segment length remain fixed so each field keeps its usable footprint.
+        const centroid = sourcePoints.reduce(
+            (sum, point) => [sum[0] + point[0] / sourcePoints.length, sum[1] + point[1] / sourcePoints.length],
+            [0, 0]
+        );
+        const scaled = sourcePoints.map(([x, y]) => [
+            centroid[0] + (x - centroid[0]) * scale,
+            centroid[1] + (y - centroid[1]) * scale
+        ]);
+
+        // Simplify sampling noise and small wiggles. Tolerance is deliberately
+        // conservative so major corners and straights remain recognizable.
+        const tolerance = Math.max(0.01, Math.min(segmentLength * 0.06, trackWidth * 0.12));
+        const first = scaled[0];
+        const last = scaled[scaled.length - 1];
+        const closed = Math.hypot(last[0] - first[0], last[1] - first[1]) < Math.max(0.001, originalLength * scale * 0.001);
+        let simplified = this.simplifyPolyline(scaled, tolerance, closed);
+
+        // Simplification can slightly change path length. Correct that drift by
+        // scaling the centerline only, then keep the field width untouched.
+        const simplifiedLength = this.calculatePolylineLength(simplified);
+        if (simplifiedLength > 0) {
+            const correction = desiredLength / simplifiedLength;
+            const simplifiedCentroid = simplified.reduce(
+                (sum, point) => [sum[0] + point[0] / simplified.length, sum[1] + point[1] / simplified.length],
+                [0, 0]
+            );
+            simplified = simplified.map(([x, y]) => [
+                simplifiedCentroid[0] + (x - simplifiedCentroid[0]) * correction,
+                simplifiedCentroid[1] + (y - simplifiedCentroid[1]) * correction
+            ]);
+        }
+
+        const finalScale = scale * (simplifiedLength > 0 ? desiredLength / simplifiedLength : 1);
+
+        // A fixed-width road can self-intersect after aggressive scaling. Smooth
+        // the centerline progressively until both offset borders are valid.
+        const smoothed = this.smoothUntilBordersAreValid(simplified, trackWidth);
+        simplified = smoothed.points;
+
+        console.log(`Track geometry optimized: centerline scale ${finalScale.toFixed(3)}, fixed field width ${trackWidth}, ${sourcePoints.length} -> ${simplified.length} points; smoothing passes: ${smoothed.passes}`);
+        return { points: simplified, scale: finalScale, smoothingPasses: smoothed.passes };
+    }
+
+    smoothUntilBordersAreValid(points, trackWidth) {
+        const closed = Math.hypot(
+            points[0][0] - points[points.length - 1][0],
+            points[0][1] - points[points.length - 1][1]
+        ) < Math.max(0.001, this.calculatePolylineLength(points) * 0.001);
+
+        let candidate = points.map(point => [...point]);
+        if (this.trackBordersAreValid(candidate, trackWidth)) {
+            return { points: candidate, passes: 0 };
+        }
+
+        // Repeated gentle Laplacian smoothing rounds sharp turns while retaining
+        // the route's broad shape. The field width itself is never changed.
+        const maxPasses = 30;
+        for (let pass = 1; pass <= maxPasses; pass++) {
+            candidate = this.smoothCenterlineOnce(candidate, closed);
+            if (this.trackBordersAreValid(candidate, trackWidth)) {
+                return { points: candidate, passes: pass };
+            }
+        }
+
+        throw new Error(
+            'The optimized track still has overlapping borders after curve smoothing. ' +
+            'Please choose a higher target field count or use a less aggressive reduction.'
+        );
+    }
+
+    smoothCenterlineOnce(points, closed) {
+        const hasDuplicateClosure = closed &&
+            Math.hypot(points[0][0] - points[points.length - 1][0], points[0][1] - points[points.length - 1][1]) < 1e-8;
+        const uniqueCount = hasDuplicateClosure ? points.length - 1 : points.length;
+        if (uniqueCount < 4) return points.map(point => [...point]);
+
+        const result = [];
+        for (let i = 0; i < uniqueCount; i++) {
+            if (!closed && (i === 0 || i === uniqueCount - 1)) {
+                result.push([...points[i]]);
+                continue;
+            }
+            const previous = points[(i - 1 + uniqueCount) % uniqueCount];
+            const current = points[i];
+            const next = points[(i + 1) % uniqueCount];
+            // Conservative smoothing: retain half of each vertex's original position.
+            result.push([
+                current[0] * 0.5 + (previous[0] + next[0]) * 0.25,
+                current[1] * 0.5 + (previous[1] + next[1]) * 0.25
+            ]);
+        }
+        if (hasDuplicateClosure) result.push([...result[0]]);
+        return result;
+    }
+
+    trackBordersAreValid(centerline, trackWidth) {
+        if (!centerline || centerline.length < 4) return false;
+        const left = this.createParallelLine(centerline, trackWidth / 2, 'left');
+        const right = this.createParallelLine(centerline, trackWidth / 2, 'right');
+
+        // Reject self-crossing borders and intersections between opposite sides.
+        return !this.polylineHasSelfIntersections(left) &&
+               !this.polylineHasSelfIntersections(right) &&
+               !this.polylinesIntersect(left, right, true);
+    }
+
+    polylineHasSelfIntersections(points) {
+        const count = points.length - 1;
+        for (let i = 0; i < count; i++) {
+            for (let j = i + 2; j < count; j++) {
+                if (i === 0 && j === count - 1) continue; // adjacent at loop closure
+                if (this.lineSegmentsIntersect(points[i], points[i + 1], points[j], points[j + 1])) return true;
+            }
+        }
+        return false;
+    }
+
+    polylinesIntersect(a, b, skipCorrespondingEnds = false) {
+        for (let i = 0; i < a.length - 1; i++) {
+            for (let j = 0; j < b.length - 1; j++) {
+                if (skipCorrespondingEnds && (Math.abs(i - j) <= 1 || (i === 0 && j === b.length - 2) || (j === 0 && i === a.length - 2))) {
+                    continue;
+                }
+                if (this.lineSegmentsIntersect(a[i], a[i + 1], b[j], b[j + 1])) return true;
+            }
+        }
+        return false;
+    }
+
+    lineSegmentsIntersect(a, b, c, d) {
+        const cross = (p, q, r) => (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
+        const epsilon = 1e-8;
+        const abC = cross(a, b, c);
+        const abD = cross(a, b, d);
+        const cdA = cross(c, d, a);
+        const cdB = cross(c, d, b);
+        return ((abC > epsilon && abD < -epsilon) || (abC < -epsilon && abD > epsilon)) &&
+               ((cdA > epsilon && cdB < -epsilon) || (cdA < -epsilon && cdB > epsilon));
+    }
+
+    calculatePolylineLength(points) {
+        let length = 0;
+        for (let i = 1; i < points.length; i++) {
+            length += Math.hypot(points[i][0] - points[i - 1][0], points[i][1] - points[i - 1][1]);
+        }
+        return length;
+    }
+
+    simplifyPolyline(points, tolerance, closed = false) {
+        if (points.length <= 3) return points.map(point => [...point]);
+
+        const rdp = (input, epsilon) => {
+            if (input.length <= 2) return input.map(point => [...point]);
+            const start = input[0];
+            const end = input[input.length - 1];
+            const dx = end[0] - start[0];
+            const dy = end[1] - start[1];
+            const denominator = dx * dx + dy * dy;
+            let maxDistance = -1;
+            let maxIndex = -1;
+
+            for (let i = 1; i < input.length - 1; i++) {
+                let t = denominator > 0
+                    ? ((input[i][0] - start[0]) * dx + (input[i][1] - start[1]) * dy) / denominator
+                    : 0;
+                t = Math.max(0, Math.min(1, t));
+                const px = start[0] + t * dx;
+                const py = start[1] + t * dy;
+                const distance = Math.hypot(input[i][0] - px, input[i][1] - py);
+                if (distance > maxDistance) {
+                    maxDistance = distance;
+                    maxIndex = i;
+                }
+            }
+
+            if (maxDistance > epsilon && maxIndex > 0) {
+                const left = rdp(input.slice(0, maxIndex + 1), epsilon);
+                const right = rdp(input.slice(maxIndex), epsilon);
+                return left.slice(0, -1).concat(right);
+            }
+            return [start, end].map(point => [...point]);
+        };
+
+        if (!closed) return rdp(points, tolerance);
+
+        // Split a closed loop at its farthest point from the first point, simplify
+        // both arcs independently, then rejoin without losing the closure.
+        const loop = points.slice();
+        if (Math.hypot(loop[0][0] - loop[loop.length - 1][0], loop[0][1] - loop[loop.length - 1][1]) < 1e-8) {
+            loop.pop();
+        }
+        if (loop.length < 4) return points.map(point => [...point]);
+
+        let farthestIndex = 1;
+        let farthestDistance = -1;
+        for (let i = 1; i < loop.length; i++) {
+            const distance = Math.hypot(loop[i][0] - loop[0][0], loop[i][1] - loop[0][1]);
+            if (distance > farthestDistance) {
+                farthestDistance = distance;
+                farthestIndex = i;
+            }
+        }
+
+        const arcA = rdp(loop.slice(0, farthestIndex + 1), tolerance);
+        const arcB = rdp(loop.slice(farthestIndex).concat([loop[0]]), tolerance);
+        const result = arcA.slice(0, -1).concat(arcB);
+        if (Math.hypot(result[0][0] - result[result.length - 1][0], result[0][1] - result[result.length - 1][1]) > 1e-8) {
+            result.push([...result[0]]);
+        }
+        return result;
     }
 
     generateTrackBorders(trackWidth) {
@@ -528,7 +805,7 @@ class HeatTrackGenerator {
         return length > 0 ? [vector[0] / length, vector[1] / length] : [0, 0];
     }
 
-    divideTrackIntoSegments(segmentLength) {
+    divideTrackIntoSegments(segmentLength, targetFieldCount = null) {
         // A track whose ends are closer than this (as a ratio of segment length) is treated as a closed loop
         const CLOSED_TRACK_DISTANCE_RATIO = 0.5;
         
@@ -554,13 +831,19 @@ class HeatTrackGenerator {
         const last = this.centerlinePoints[this.centerlinePoints.length - 1];
         const isClosed = Math.hypot(last[0] - first[0], last[1] - first[1]) < segmentLength * CLOSED_TRACK_DISTANCE_RATIO;
         
-        // On a closed loop, stretch the spacing slightly so every space has the same length;
-        // on an open track keep the exact length and let the last space take the remainder
+        // When a target field count is supplied, distribute fields evenly over
+        // the complete path. This changes field density, not the underlying
+        // centerline geometry, so corners and the overall track character remain intact.
         let segmentCount, spacing;
-        if (isClosed) {
+        if (Number.isInteger(targetFieldCount) && targetFieldCount > 0) {
+            segmentCount = targetFieldCount;
+            spacing = totalLength / segmentCount;
+        } else if (isClosed) {
+            // Closed loops get evenly sized spaces close to the requested length.
             segmentCount = Math.max(1, Math.round(totalLength / segmentLength));
             spacing = totalLength / segmentCount;
         } else {
+            // Open tracks keep the requested length and allow a shorter final space.
             segmentCount = Math.floor(totalLength / segmentLength) + 1;
             spacing = segmentLength;
         }
@@ -702,6 +985,209 @@ class HeatTrackGenerator {
         });
     }
 
+
+    placeMapAnnotation(type, x, y) {
+        if (!this.trackData) {
+            this.showStatus('Generate the track before placing map elements.', 'error');
+            return;
+        }
+        if (type === 'startFinish') {
+            const nearest = this.nearestSegmentBoundary(x, y);
+            if (!nearest) return;
+            this.mapAnnotations.startFinish = {
+                x: nearest.point[0], y: nearest.point[1], angle: nearest.angle, distance: nearest.distance,
+                side: document.getElementById('gridSide').value || 'inside'
+            };
+        } else if (type === 'weather') {
+            const nearest = this.nearestCenterlineSample(x, y);
+            this.mapAnnotations.weatherAreas.push({ x, y, angle: nearest ? nearest.angle : 0, width: 136, height: 80, blue: false });
+        }
+        this.renderTrack(true);
+        this.markEdited();
+        this.saveSession();
+    }
+
+    nearestSegmentBoundary(x, y) {
+        // Start/finish belongs on an actual transverse divider between two track fields.
+        let best = null, bestDistance = Infinity;
+        (this.trackData?.segments || []).forEach(segment => {
+            const line = this.calculateSegmentLineCoordinates(segment);
+            if (!line) return;
+            const cx = line.center_point[0], cy = line.center_point[1];
+            const d = (cx - x) ** 2 + (cy - y) ** 2;
+            if (d < bestDistance) {
+                bestDistance = d;
+                const sample = this.nearestCenterlineSample(cx, cy);
+                best = { point: line.center_point, angle: sample?.angle || 0, distance: Number(segment.distance) || 0, segmentNumber: segment.segment_number };
+            }
+        });
+        return best;
+    }
+
+    nearestCenterlineSample(x, y) {
+        const points = this.centerlinePoints || [];
+        if (points.length < 2) return null;
+        let best = null, bestD = Infinity, bestI = 0;
+        points.forEach((p, i) => {
+            const d = (p[0] - x) ** 2 + (p[1] - y) ** 2;
+            if (d < bestD) { bestD = d; best = p; bestI = i; }
+        });
+        const a = points[Math.max(0, bestI - 1)], b = points[Math.min(points.length - 1, bestI + 1)];
+        return { point: best, index: bestI, angle: Math.atan2(b[1] - a[1], b[0] - a[0]) };
+    }
+
+    getTrackPoseAtDistance(distance) {
+        const points = this.trackData?.centerline || [];
+        if (points.length < 2) return null;
+        const cumulative = this.getCumulativeDistances();
+        const total = cumulative[cumulative.length - 1] || 0;
+        if (!total) return null;
+        const closed = Math.hypot(points[0][0] - points[points.length - 1][0], points[0][1] - points[points.length - 1][1]) < (this.trackData.track_width || 180);
+        let d = distance;
+        if (closed) d = ((d % total) + total) % total;
+        else d = Math.max(0, Math.min(total, d));
+        const loc = this.locateDistance(d);
+        const a = points[loc.index], b = points[Math.min(loc.index + 1, points.length - 1)];
+        const x = a[0] + (b[0] - a[0]) * loc.t;
+        const y = a[1] + (b[1] - a[1]) * loc.t;
+        const angle = Math.atan2(b[1] - a[1], b[0] - a[0]);
+        return { x, y, angle };
+    }
+
+    getStartingGridSpacing() {
+        const ds = (this.trackData?.segments || []).map(s => Number(s.distance)).filter(Number.isFinite).sort((a,b) => a-b);
+        const gaps = ds.slice(1).map((d,i) => d - ds[i]).filter(d => d > 0);
+        if (!gaps.length) return Math.max(35, (this.trackData?.track_width || 180) * 0.32);
+        gaps.sort((a,b) => a-b);
+        return gaps[Math.floor(gaps.length / 2)];
+    }
+
+    renderMapAnnotations(group) {
+        const ns = 'http://www.w3.org/2000/svg';
+        const add = (tag, attrs, parent = group) => {
+            const el = document.createElementNS(ns, tag);
+            Object.entries(attrs).forEach(([k, v]) => el.setAttribute(k, v));
+            parent.appendChild(el);
+            return el;
+        };
+        // Start/finish line and 12-car, two-column starting grid
+        const sf = this.mapAnnotations?.startFinish;
+        if (sf && this.trackData) {
+            const angle = sf.angle * 180 / Math.PI;
+            const width = Math.max(100, this.trackData.track_width || 180);
+            const g = add('g', { transform: `translate(${sf.x} ${sf.y}) rotate(${angle})`, class: 'start-finish-annotation', style: 'cursor:pointer' });
+            add('line', { x1: 0, y1: -width/2, x2: 0, y2: width/2, stroke: '#f5f0df', 'stroke-width': 12 }, g);
+            add('line', { x1: 0, y1: -width/2, x2: 0, y2: width/2, stroke: '#191919', 'stroke-width': 7, 'stroke-dasharray': '9 9' }, g);
+            // Race-style grid: 6 rows x 2 lanes, with painted open-sided boxes.
+            // Determine the inside of the first bend from centreline curvature rather
+            // than screen-left/right. If the first meters are straight, look ahead.
+            const startDistance = Number(sf.distance) || 0;
+            const rowSpacing = this.getStartingGridSpacing();
+            const sampleStep = Math.max(8, Math.min(rowSpacing * 0.22, width * 0.18));
+            const angleDelta = (a, b) => {
+                let d = b - a;
+                while (d > Math.PI) d -= Math.PI * 2;
+                while (d < -Math.PI) d += Math.PI * 2;
+                return d;
+            };
+            let firstTurnSign = 0;
+            for (let k = 0; k < 16 && !firstTurnSign; k++) {
+                const d = startDistance + k * sampleStep;
+                const before = this.getTrackPoseAtDistance(d);
+                const after = this.getTrackPoseAtDistance(d + sampleStep);
+                if (!before || !after) continue;
+                const turn = angleDelta(before.angle, after.angle);
+                if (Math.abs(turn) > 0.012) firstTurnSign = Math.sign(turn);
+            }
+            // On a completely straight track, retain a deterministic side convention.
+            if (!firstTurnSign) firstTurnSign = 1;
+            const insideSign = firstTurnSign;
+            const poleSideSign = (sf.side === 'outside' ? -insideSign : insideSign);
+            const boxLength = Math.max(38, Math.min(rowSpacing * 0.48, width * 0.58));
+            const boxAcross = Math.max(30, Math.min(width * 0.34, rowSpacing * 0.38));
+            const lineWidth = Math.max(2.4, width * 0.014);
+            for (let i = 0; i < 12; i++) {
+                const row = Math.floor(i / 2);
+                const lane = i % 2;
+                // The first pair occupies the first complete track field after the line.
+                const fieldDistance = startDistance - (row + 0.5) * rowSpacing;
+                const pose = this.getTrackPoseAtDistance(fieldDistance);
+                if (!pose) continue;
+
+                const tangent = { x: Math.cos(pose.angle), y: Math.sin(pose.angle) };
+                const normal = { x: -tangent.y, y: tangent.x };
+                const laneSign = lane === 0 ? poleSideSign : -poleSideSign;
+                const lateral = width * 0.245;
+                const cx = pose.x + normal.x * lateral * laneSign;
+                const cy = pose.y + normal.y * lateral * laneSign;
+                const box = add('g', {
+                    transform: `translate(${cx} ${cy}) rotate(${pose.angle * 180 / Math.PI})`,
+                    class: 'starting-grid-box'
+                }, group);
+
+                // Three-sided painted rectangle, open towards the centreline.
+                const x0 = -boxLength / 2, x1 = boxLength / 2;
+                const innerY = -laneSign * boxAcross / 2;
+                const outerY = laneSign * boxAcross / 2;
+                add('path', {
+                    d: `M ${x0} ${outerY} L ${x1} ${outerY} M ${x0} ${outerY} L ${x0} ${innerY} M ${x1} ${outerY} L ${x1} ${innerY}`,
+                    fill: 'none',
+                    stroke: '#f7f3e8',
+                    'stroke-width': lineWidth,
+                    'stroke-linecap': 'square',
+                    'stroke-linejoin': 'miter',
+                    class: 'starting-grid-box-outline'
+                }, box);
+
+                // A short inner guide at the open edge makes each slot read as a
+                // painted race-grid box without closing it into a solid rectangle.
+                const tick = boxLength * 0.16;
+                add('path', {
+                    d: `M ${x0} ${innerY} l ${tick} 0 M ${x1 - tick} ${innerY} L ${x1} ${innerY}`,
+                    fill: 'none',
+                    stroke: '#f7f3e8',
+                    'stroke-width': lineWidth * 0.72,
+                    'stroke-linecap': 'square'
+                }, box);
+
+                const number = add('text', {
+                    x: 0,
+                    y: 0,
+                    transform: 'rotate(90)',
+                    'text-anchor': 'middle',
+                    'dominant-baseline': 'central',
+                    'font-size': Math.max(17, Math.min(25, boxAcross * 0.62)),
+                    'font-weight': 900,
+                    fill: '#f7f3e8',
+                    'paint-order': 'stroke',
+                    stroke: '#171512',
+                    'stroke-width': 2.8,
+                    class: 'starting-grid-number'
+                }, box);
+                number.textContent = String(i + 1);
+            }
+            const label = add('text', { x: 14, y: -width/2 - 12, fill: '#f4ecda', 'font-size': 20, 'font-weight': 800, 'paint-order': 'stroke', stroke: '#171512', 'stroke-width': 4 }, g);
+            label.textContent = 'START / FINISH';
+        }
+        (this.mapAnnotations?.weatherAreas || []).forEach((a, i) => {
+            const g = add('g', { class: 'weather-placement-area', 'data-weather-index': i, style: 'cursor:pointer', transform: `translate(${a.x} ${a.y}) rotate(${(a.angle || 0) * 180 / Math.PI})` });
+            const stroke = a.blue ? '#38bde8' : '#171717';
+            const fill = a.blue ? '#38bde8' : '#ffffff';
+            const left = -a.width / 2, top = -a.height / 2;
+            // Original Heat weather board: dark offset backing, white face, one large
+            // left compartment and three stacked compartments on the right.
+            add('rect', { x: left + 5, y: top + 5, width: a.width, height: a.height, rx: 2, fill: '#111111', stroke: '#111111', 'stroke-width': 2, opacity: .85 }, g);
+            add('rect', { x: left, y: top, width: a.width, height: a.height, rx: 1, fill, 'fill-opacity': 1, stroke, 'stroke-width': 3 }, g);
+            // Heat-style token board: one large bay on the left and three stacked bays on the right.
+            add('line', { x1: left + a.width * .43, y1: top, x2: left + a.width * .43, y2: top + a.height, stroke, 'stroke-width': 3 }, g);
+            [1, 2].forEach(row => add('line', { x1: left + a.width * .43, y1: top + a.height * row / 3, x2: left + a.width, y2: top + a.height * row / 3, stroke, 'stroke-width': 3 }, g));
+            const t = add('text', { x: left + a.width * .215, y: 5, 'text-anchor': 'middle', fill: stroke, 'font-size': 13, 'font-weight': 800 }, g);
+            t.textContent = String(i + 1);
+        });
+
+
+    }
+
     renderTrack(preserveView = false) {
         if (!this.trackData) return;
 
@@ -743,8 +1229,47 @@ class HeatTrackGenerator {
         this.renderSegmentDivisions(trackGroup);
         this.renderKerbs(trackGroup);
         this.renderWhiteLines(trackGroup);
+        this.renderMapAnnotations(trackGroup);
 
         svg.appendChild(trackGroup);
+        this.updatePrintSize();
+    }
+
+    updatePrintSize() {
+        const result = document.getElementById('printSizeResult');
+        if (!result) return;
+        const trackGroup = document.querySelector('#trackCanvas #trackGroup');
+        if (!this.trackData || !trackGroup) {
+            result.textContent = '–';
+            document.getElementById('printSizePixels').textContent = 'Erzeuge eine Strecke, um die Druckmaße zu berechnen.';
+            document.getElementById('printSizeSvg').textContent = '';
+            return;
+        }
+        try {
+            const bbox = trackGroup.getBBox();
+            const margin = Math.max(this.visualSettings.whiteLineWidth, this.visualSettings.kerbWidth, this.visualSettings.borderWidth) + 20;
+            const width = bbox.width + margin * 2;
+            const height = bbox.height + margin * 2;
+            const requestedWidth = Math.max(1, Number(document.getElementById('exportWidth').value) || 4000);
+            const dpi = Math.max(1, Number(document.getElementById('printDpi').value) || 300);
+            const maxSide = 16000;
+            const scale = Math.min(requestedWidth / width, maxSide / width, maxSide / height);
+            const pxWidth = Math.round(width * scale);
+            const pxHeight = Math.round(height * scale);
+            const cmWidth = pxWidth / dpi * 2.54;
+            const cmHeight = pxHeight / dpi * 2.54;
+            const svgWidth = width / 96 * 2.54;
+            const svgHeight = height / 96 * 2.54;
+            const fmt = value => value.toLocaleString('de-DE', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+            result.textContent = `${fmt(cmWidth)} × ${fmt(cmHeight)} cm`;
+            document.getElementById('printSizePixels').textContent =
+                `PNG: ${pxWidth.toLocaleString('de-DE')} × ${pxHeight.toLocaleString('de-DE')} px bei ${dpi} DPI`;
+            document.getElementById('printSizeSvg').textContent =
+                `SVG-Vektor bei 96 DPI: ${fmt(svgWidth)} × ${fmt(svgHeight)} cm`;
+        } catch (error) {
+            result.textContent = 'Noch nicht verfügbar';
+            document.getElementById('printSizePixels').textContent = 'Die Streckenmaße konnten nicht ermittelt werden.';
+        }
     }
 
     autoScaleAndCenter(trackGroup) {
@@ -767,14 +1292,24 @@ class HeatTrackGenerator {
 
             const segmentFill = document.createElementNS('http://www.w3.org/2000/svg', 'path');
             segmentFill.setAttribute('d', segmentFillPath);
-            segmentFill.setAttribute('fill', this.visualSettings.trackFillColor);
+            const surfaceColors = {
+                gravel: '#b97848',
+                tunnel: '#171a20',
+                rain: '#368bb8'
+            };
+            const fullSurface = segment.surface_type === 'gravel' || segment.surface_type === 'tunnel' || segment.surface_type === 'rain';
+            segmentFill.setAttribute('fill', surfaceColors[segment.surface_type] || this.visualSettings.trackFillColor);
+            segmentFill.setAttribute('fill-opacity', fullSurface ? (segment.surface_type === 'tunnel' ? '0.68' : '0.48') : '1');
             segmentFill.setAttribute('stroke', 'none');
             segmentFill.setAttribute('class', 'segment-fill');
             segmentFill.setAttribute('data-segment-id', segment.segment_number);
             segmentFill.style.cursor = this.getCursorForMode();
             segmentFill.style.pointerEvents = 'auto';
-            
             group.appendChild(segmentFill);
+
+
+
+
         });
     }
 
@@ -826,6 +1361,7 @@ class HeatTrackGenerator {
         return pathData;
     }
 
+
     renderTrackBorders(group) {
         // Calculate track borders at configurable distance from centerline
         const borderDistance = (this.trackData.track_width / 2) * this.visualSettings.borderOffset;
@@ -876,7 +1412,9 @@ class HeatTrackGenerator {
             const previousSegment = currentGroup.segments[currentGroup.segments.length - 1];
             
             // For kerbs, only group if segments are consecutive by number AND have overlapping sides
-            const isConsecutive = (currentSegment.segment_number === previousSegment.segment_number + 1);
+            const isConsecutive = (currentSegment.segment_number === previousSegment.segment_number + 1) && !!currentSegment.chicane_mode === !!previousSegment.chicane_mode
+                && !!currentSegment.chicane_left === !!previousSegment.chicane_left
+                && !!currentSegment.chicane_right === !!previousSegment.chicane_right;
             const overlappingSides = this.doKerbSidesOverlap(previousSegment.kerb_side, currentSegment.kerb_side);
             
             if (isConsecutive && overlappingSides) {
@@ -919,7 +1457,7 @@ class HeatTrackGenerator {
         
         // Create unified kerb paths for each continuous side
         sidesToRender.forEach(sideInfo => {
-            this.createUnifiedKerbPath(sideInfo.startRatio, sideInfo.endRatio, sideInfo.side, borderDistance, group, `${firstSegment.segment_number}-${sideInfo.side}`);
+            this.createUnifiedKerbPath(sideInfo.startRatio, sideInfo.endRatio, sideInfo.side, borderDistance, group, `${firstSegment.segment_number}-${sideInfo.side}`, !!sideInfo.isChicane);
         });
     }
 
@@ -942,9 +1480,9 @@ class HeatTrackGenerator {
             const hasLeft = (segmentSide === 'left' || segmentSide === 'both');
             if (hasLeft) {
                 if (!currentLeftRun) {
-                    currentLeftRun = { startRatio: segmentStartRatio, endRatio: segmentEndRatio };
+                    currentLeftRun = { startRatio: segmentStartRatio, endRatio: segmentEndRatio, isChicane: !!segment.chicane_left };
                 } else {
-                    currentLeftRun.endRatio = segmentEndRatio;
+                    currentLeftRun.endRatio = segmentEndRatio; currentLeftRun.isChicane = !!segment.chicane_left;
                 }
             } else {
                 if (currentLeftRun) {
@@ -957,9 +1495,9 @@ class HeatTrackGenerator {
             const hasRight = (segmentSide === 'right' || segmentSide === 'both');
             if (hasRight) {
                 if (!currentRightRun) {
-                    currentRightRun = { startRatio: segmentStartRatio, endRatio: segmentEndRatio };
+                    currentRightRun = { startRatio: segmentStartRatio, endRatio: segmentEndRatio, isChicane: !!segment.chicane_right };
                 } else {
-                    currentRightRun.endRatio = segmentEndRatio;
+                    currentRightRun.endRatio = segmentEndRatio; currentRightRun.isChicane = !!segment.chicane_right;
                 }
             } else {
                 if (currentRightRun) {
@@ -980,7 +1518,7 @@ class HeatTrackGenerator {
         return [...leftRuns, ...rightRuns];
     }
 
-    createUnifiedKerbPath(startRatio, endRatio, side, borderDistance, group, groupId) {
+    createUnifiedKerbPath(startRatio, endRatio, side, borderDistance, group, groupId, isChicane = false) {
         // Get the centerline segment for the unified kerb
         const centerlineStartIndex = Math.floor(startRatio * (this.trackData.centerline.length - 1));
         const centerlineEndIndex = Math.ceil(endRatio * (this.trackData.centerline.length - 1));
@@ -997,7 +1535,7 @@ class HeatTrackGenerator {
         const kerbPoints = this.createParallelLine(centerlineSegment, kerbOffset, side);
         
         if (kerbPoints.length > 1) {
-            this.createKerbPath(kerbPoints, `unified-${side}-kerb-group-${groupId}`, group);
+            this.createKerbPath(kerbPoints, `unified-${side}-kerb-group-${groupId}`, group, isChicane);
         }
     }
 
@@ -1157,8 +1695,8 @@ class HeatTrackGenerator {
     }
 
     createKerbHitAreas(segment, group) {
-        // Only create kerb hit areas in kerb mode
-        if (this.currentMode !== 'kerb') return;
+        // Kerb hit areas are also needed in chicane mode so individual curbs can be toggled.
+        if (!['kerb', 'chicane'].includes(this.currentMode)) return;
         
         const totalLength = this.calculateTrackLength();
         const startRatio = (segment.distance || 0) / totalLength;
@@ -1220,7 +1758,7 @@ class HeatTrackGenerator {
             line.setAttribute('y1', lineCoords.line_start[1]);
             line.setAttribute('x2', lineCoords.line_end[0]);
             line.setAttribute('y2', lineCoords.line_end[1]);
-            line.setAttribute('stroke', 'white');
+            line.setAttribute('stroke', segment.legend_line ? '#f28c28' : (segment.chicane_mode ? '#168bd2' : 'white'));
             line.setAttribute('stroke-width', this.getSegmentStrokeWidth(segment.is_curve));
             line.setAttribute('opacity', '1');
             line.setAttribute('class', 'segment-line-visual');
@@ -1303,7 +1841,8 @@ class HeatTrackGenerator {
         
         // Create the speed limit sign image
         const signImage = document.createElementNS('http://www.w3.org/2000/svg', 'image');
-    signImage.setAttribute('href', this.imageCache['assets/speed_limit_sign.png'] || 'assets/speed_limit_sign.png');
+    const speedAsset = segment.chicane_mode ? 'assets/speed_limit_sign_blue.png' : 'assets/speed_limit_sign.png';
+        signImage.setAttribute('href', this.imageCache[speedAsset] || speedAsset);
         signImage.setAttribute('x', -signSize / 2);
         signImage.setAttribute('y', -signSize / 2);
         signImage.setAttribute('width', signSize);
@@ -1338,12 +1877,29 @@ class HeatTrackGenerator {
         signGroup.setAttribute('class', `distance-sign ${this.currentMode === 'edit' ? 'draggable' : ''}`);
         signGroup.setAttribute('data-segment-id', segment.segment_number);
         signGroup.setAttribute('transform', `translate(${numberInfo.position[0]}, ${numberInfo.position[1]}) rotate(${angle})`);
-        signGroup.style.pointerEvents = (this.currentMode === 'edit' || this.currentMode === 'curve') ? 'auto' : 'none';
-        signGroup.style.cursor = this.currentMode === 'edit' ? 'move' : (this.currentMode === 'curve' ? 'pointer' : 'default');
+        if (segment.distance_sign_shadow) {
+            // SVG-native drop shadow is retained by both SVG and PNG exports.
+            signGroup.setAttribute('filter', 'drop-shadow(0px 2px 0px #000000) drop-shadow(2px 3px 3px rgba(0,0,0,0.95))');
+        }
+        signGroup.style.pointerEvents = (this.currentMode === 'edit' || this.currentMode === 'curve' || this.currentMode === 'distanceShadow') ? 'auto' : 'none';
+        signGroup.style.cursor = this.currentMode === 'edit' ? 'move' : ((this.currentMode === 'curve' || this.currentMode === 'distanceShadow') ? 'pointer' : 'default');
         
         // Calculate size based on visual settings
         const signSize = this.visualSettings.distanceSignSize;
         
+        // Optional black backing makes the orange distance tile stand out clearly on aerial imagery.
+        if (segment.distance_sign_shadow) {
+            const backing = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+            const b = signSize * 0.56;
+            backing.setAttribute('d', `M 0 ${-b} L ${b} 0 L 0 ${b} L ${-b} 0 Z`);
+            backing.setAttribute('fill', '#050505');
+            backing.setAttribute('stroke', '#050505');
+            backing.setAttribute('stroke-width', Math.max(2, signSize * 0.08));
+            backing.setAttribute('transform', 'translate(3 4)');
+            backing.setAttribute('class', 'distance-sign-black-backing');
+            signGroup.appendChild(backing);
+        }
+
         // Create the distance sign image
         const signImage = document.createElementNS('http://www.w3.org/2000/svg', 'image');
     signImage.setAttribute('href', this.imageCache['assets/distance_sign.png'] || 'assets/distance_sign.png');
@@ -1404,7 +1960,10 @@ class HeatTrackGenerator {
             case 'edit': return 'move';
             case 'curve':
             case 'kerb':
-            case 'whiteLine': return 'pointer';
+            case 'whiteLine':
+            case 'chicane':
+            case 'surface':
+            case 'eraser': return 'pointer';
             case 'pan': return 'grab';
             default: return 'crosshair';
         }
@@ -1427,7 +1986,9 @@ class HeatTrackGenerator {
     applySettingsToUI(settings) {
         Object.keys(settings).forEach(key => {
             const element = document.getElementById(key);
-            if (element) element.value = settings[key];
+            if (!element) return;
+            if (element.type === 'checkbox') element.checked = Boolean(settings[key]);
+            else element.value = settings[key];
         });
     }
 
@@ -1457,7 +2018,9 @@ class HeatTrackGenerator {
         const settingName = e.target.id;
         let value;
         
-        if (e.target.type === 'color') {
+        if (e.target.type === 'checkbox') {
+            value = e.target.checked;
+        } else if (e.target.type === 'color') {
             value = e.target.value; // Color inputs return hex strings
         } else {
             value = parseFloat(e.target.value);
@@ -1480,12 +2043,14 @@ class HeatTrackGenerator {
         
         if (e.target.id === 'trackWidth') {
             // Width doesn't move the spaces, so redraw the edges and keep all edits
-            const trackWidth = parseFloat(e.target.value);
-            if (!(trackWidth > 0)) {
-                e.target.value = this.trackData.track_width;
+            const inputTrackWidth = parseFloat(e.target.value);
+            if (!(inputTrackWidth > 0)) {
+                e.target.value = this.trackData.original_track_width || this.trackData.track_width;
                 return;
             }
+            const trackWidth = inputTrackWidth;
             this.generateTrackBorders(trackWidth);
+            this.trackData.original_track_width = inputTrackWidth;
             this.trackData.track_width = trackWidth;
             this.trackData.left_border = this.leftBorderPoints;
             this.trackData.right_border = this.rightBorderPoints;
@@ -1532,6 +2097,10 @@ class HeatTrackGenerator {
         document.getElementById('kerbControls').style.display = mode === 'kerb' ? 'block' : 'none';
         document.getElementById('whiteLineControls').style.display = mode === 'whiteLine' ? 'block' : 'none';
         document.getElementById('editControls').style.display = mode === 'edit' ? 'block' : 'none';
+        ['startFinish','weather','chicane','legend','surface'].forEach(name => {
+            const el = document.getElementById(`${name}ModeControls`);
+            if (el) el.style.display = mode === name ? 'block' : 'none';
+        });
         
         document.getElementById('trackCanvas').style.cursor = this.getCursorForMode();
 
@@ -1551,7 +2120,83 @@ class HeatTrackGenerator {
         const element = e.target;
         let handledByMode = false;
         
-        if (this.currentMode === 'curve') {
+        if (['startFinish','weather'].includes(this.currentMode)) {
+            const p = this.viewBoxToTrack(x, y);
+            this.placeMapAnnotation(this.currentMode, p.x, p.y);
+            handledByMode = true;
+        } else if (this.currentMode === 'distanceShadow') {
+            const sign = element.closest('.distance-sign');
+            if (sign) {
+                const seg = this.trackData?.segments.find(s => s.segment_number === Number(sign.dataset.segmentId));
+                if (seg) {
+                    seg.distance_sign_shadow = !seg.distance_sign_shadow;
+                    this.renderTrack(true);
+                    this.markEdited();
+                    this.saveSession();
+                }
+                handledByMode = true;
+            }
+        } else if (this.currentMode === 'surface') {
+            const field = element.closest('.segment-fill');
+            if (field) {
+                const seg = this.trackData?.segments.find(s => s.segment_number === Number(field.dataset.segmentId));
+                if (seg) {
+                    const selected = document.getElementById('surfaceType')?.value || '';
+                    if (selected) {
+                        seg.surface_type = selected;
+                    } else {
+                        delete seg.surface_type;
+                    }
+                    // Clear any legacy half-field properties from earlier experimental versions.
+                    delete seg.surface_type_left;
+                    delete seg.surface_type_right;
+                    this.renderTrack(true);
+                    this.markEdited();
+                    this.saveSession();
+                }
+                handledByMode = true;
+            }
+        } else if (this.currentMode === 'chicane') {
+            if (element.classList.contains('kerb-hit-area')) {
+                const seg = this.trackData?.segments.find(s => s.segment_number === Number(element.dataset.segmentId));
+                if (seg) {
+                    const side = element.dataset.kerbSide;
+                    const key = side === 'left' ? 'chicane_left' : 'chicane_right';
+                    seg[key] = !seg[key];
+                    this.renderTrack(true); this.markEdited(); this.saveSession();
+                }
+                handledByMode = true;
+            } else if (element.classList.contains('segment-line')) {
+                const seg = this.trackData?.segments.find(s => s.segment_number === Number(element.dataset.segmentId));
+                if (seg && seg.is_curve) {
+                    seg.chicane_mode = !seg.chicane_mode;
+                    this.renderTrack(true); this.markEdited(); this.saveSession();
+                }
+                handledByMode = true;
+            } else if (element.closest('.weather-placement-area')) {
+                const index = Number(element.closest('.weather-placement-area').dataset.weatherIndex);
+                const area = this.mapAnnotations.weatherAreas[index];
+                if (area) { area.blue = !area.blue; this.renderTrack(true); this.markEdited(); this.saveSession(); }
+                handledByMode = true;
+            }
+        } else if (this.currentMode === 'eraser') {
+            const weather = element.closest('.weather-placement-area');
+            if (weather) {
+                const index = Number(weather.dataset.weatherIndex);
+                this.mapAnnotations.weatherAreas.splice(index, 1);
+                this.renderTrack(true); this.markEdited(); this.saveSession();
+            } else if (element.closest('.start-finish-annotation')) {
+                this.mapAnnotations.startFinish = null;
+                this.renderTrack(true); this.markEdited(); this.saveSession();
+            }
+            handledByMode = true;
+        } else if (this.currentMode === 'legend') {
+            if (element.classList.contains('segment-line')) {
+                const seg = this.trackData?.segments.find(s => s.segment_number === Number(element.dataset.segmentId));
+                if (seg) { seg.legend_line = !seg.legend_line; this.renderTrack(true); this.markEdited(); this.saveSession(); }
+                handledByMode = true;
+            }
+        } else if (this.currentMode === 'curve') {
             if (element.classList.contains('segment-line')) {
                 this.handleCurveSelection(element);
                 handledByMode = true;
@@ -2217,7 +2862,7 @@ class HeatTrackGenerator {
         }
     }
 
-    createKerbPath(points, id, group) {
+    createKerbPath(points, id, group, isChicane = false) {
         if (points.length < 2) return;
         
         const pathData = points.map((point, index) => 
@@ -2227,7 +2872,7 @@ class HeatTrackGenerator {
         // Create base white kerb stripe
         const whiteKerbPath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
         whiteKerbPath.setAttribute('d', pathData);
-        whiteKerbPath.setAttribute('stroke', this.visualSettings.kerbWhiteColor);
+        whiteKerbPath.setAttribute('stroke', isChicane ? '#ffffff' : this.visualSettings.kerbWhiteColor);
         whiteKerbPath.setAttribute('stroke-width', this.visualSettings.kerbWidth);
         whiteKerbPath.setAttribute('fill', 'none');
         whiteKerbPath.style.pointerEvents = 'none';
@@ -2236,7 +2881,7 @@ class HeatTrackGenerator {
         // Create red striped pattern on top
         const redKerbPath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
         redKerbPath.setAttribute('d', pathData);
-        redKerbPath.setAttribute('stroke', this.visualSettings.kerbRedColor);
+        redKerbPath.setAttribute('stroke', isChicane ? '#168bd2' : this.visualSettings.kerbRedColor);
         redKerbPath.setAttribute('stroke-width', this.visualSettings.kerbWidth);
         redKerbPath.setAttribute('stroke-dasharray', `${this.visualSettings.kerbDashLength} ${this.visualSettings.kerbGapLength}`);
         redKerbPath.setAttribute('fill', 'none');
@@ -2376,6 +3021,7 @@ class HeatTrackGenerator {
             const sessionData = {
                 centerlinePoints: this.centerlinePoints,
                 trackData: this.trackData,
+                mapAnnotations: this.mapAnnotations,
                 viewState: {
                     scale: this.scale,
                     panX: this.panX,
@@ -2405,10 +3051,19 @@ class HeatTrackGenerator {
                 return;
             }
             
+            this.mapAnnotations = sessionData.mapAnnotations || { startFinish: null, weatherAreas: [] };
+            this.mapAnnotations.weatherAreas = this.mapAnnotations.weatherAreas || [];
+            delete this.mapAnnotations.raceInfo;
+            delete this.mapAnnotations.raceResults;
+            const gridSideSelect = document.getElementById('gridSide');
+            if (gridSideSelect && this.mapAnnotations.startFinish?.side) {
+                gridSideSelect.value = this.mapAnnotations.startFinish.side;
+            }
             // Restore track data (or just the centerline preview if no track was generated yet).
             // Nothing here may save the session before trackData is restored, or the track is lost.
             if (sessionData.trackData) {
                 this.trackData = sessionData.trackData;
+                this.sourceCenterlinePoints = this.trackData.source_centerline_points || this.trackData.centerline;
                 // Share one array so cached distances apply to both
                 this.centerlinePoints = this.trackData.centerline;
                 this.renderTrack();
@@ -2458,6 +3113,7 @@ class HeatTrackGenerator {
                 centerlinePoints: this.centerlinePoints,
                 trackData: this.trackData,
                 visualSettings: this.visualSettings,
+                mapAnnotations: this.mapAnnotations,
                 metadata: {
                     trackWidth: this.trackData.track_width,
                     segmentLength: this.trackData.segment_length,
@@ -2500,8 +3156,13 @@ class HeatTrackGenerator {
             // Load the track data (one shared centerline array, as after generating)
             this.trackData = trackData.trackData;
             this.centerlinePoints = this.trackData.centerline || trackData.centerlinePoints;
+            this.sourceCenterlinePoints = this.trackData.source_centerline_points || this.centerlinePoints;
             this.trackData.centerline = this.centerlinePoints;
             
+            this.mapAnnotations = trackData.mapAnnotations || { startFinish: null, weatherAreas: [] };
+            this.mapAnnotations.weatherAreas = this.mapAnnotations.weatherAreas || [];
+            delete this.mapAnnotations.raceInfo;
+            delete this.mapAnnotations.raceResults;
             // Load visual settings if available
             if (trackData.visualSettings) {
                 this.visualSettings = { ...this.visualSettings, ...trackData.visualSettings };
